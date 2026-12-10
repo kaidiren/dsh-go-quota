@@ -109,7 +109,7 @@ mockUsageFetch()
   assert.equal(out.json.usage.monthly.percent, 34)
   // 34% × $100 = $34
   assert.equal((out.json.limits.monthly * out.json.usage.monthly.percent) / 100, 34)
-  // 沙箱里既没有缓存、同步也不会成功（mock 的 fetch 返回 JSON 不是 HTML），所以用内置兜底表
+  // 沙箱里既没有缓存、同步也不会成功（mock 返回的是 usage 结构、不是 models 的 data 数组），所以用内置兜底表
   assert.equal(out.json.tableSource, 'builtin')
 }
 
@@ -142,6 +142,23 @@ mockUsageFetch()
   assert.equal(out.json.model, 'deepseek-flash', '回报的仍是官方现用名')
   assert.equal(out.json.limitSource, 'model', 'deepseek-flash 就是 V4.1 Flash，必须命中而不是兜底')
   assert.deepEqual(out.json.limits, { rolling: 20, weekly: 50, monthly: 100 }, '同一档 $100')
+}
+
+// ── 3c. canonical 全名与带 provider 前缀的模型名（走内置兜底表）──
+mockUsageFetch()
+{
+  const { routes, ctx } = fakeContext('deepseek/deepseek-v4.1-flash-1017')
+  mod.apply(ctx)
+  const out = await call(routes.get('/dsh-go-quota/usage'))
+  assert.equal(out.json.limitSource, 'model', 'canonical 全名应命中（后缀别名）')
+  assert.deepEqual(out.json.limits, { rolling: 20, weekly: 50, monthly: 100 })
+}
+{
+  const { routes, ctx } = fakeContext('opencode-go/glm-5.3')
+  mod.apply(ctx)
+  const out = await call(routes.get('/dsh-go-quota/usage'))
+  assert.equal(out.json.limitSource, 'model', '带 provider 前缀应按后缀命中')
+  assert.deepEqual(out.json.limits, { rolling: 40, weekly: 100, monthly: 200 }, '非 DeepSeek 模型同样命中（全部模型口径）')
 }
 
 // ── 4. 未收录模型：标成 default，界面据此不显示括号 ──
@@ -189,15 +206,15 @@ mockUsageFetch()
   }
 }
 
-// ── 6. 免费模型不再被跟踪：退回兜底，不再显示为无限 ──
+// ── 6. 限时免费模型（monthly_usage === null）：显示为无限、不给金额 ──
 mockUsageFetch()
 {
-  const { routes, ctx } = fakeContext('beam-free')
+  const { routes, ctx } = fakeContext('muse-ember-1.1-free')
   mod.apply(ctx)
   const out = await call(routes.get('/dsh-go-quota/usage'))
-  assert.equal(out.json.unlimited, false, '免费模型已不在跟踪范围内')
-  assert.equal(out.json.limitSource, 'default')
-  assert.deepEqual(out.json.limits, { rolling: 12, weekly: 30, monthly: 60 }, '兜底仍给 $60')
+  assert.equal(out.json.unlimited, true, '免费模型应标为不限量')
+  assert.equal(out.json.limitSource, 'model')
+  assert.equal(out.json.limits, null, '不限量模型没有金额表')
 }
 
 // ── 7. 上游 403：路由返回 502 与可读原因 ──
@@ -219,38 +236,72 @@ mockUsageFetch()
   assert.equal(out.status, 405)
 }
 
-// ── 9. 官方文档页解析：模型名归一化 + 只留 DeepSeek ──
+// ── 9. models 接口解析：固定取 go 档、全部模型收录、null 为不限量、canonical 别名 ──
 {
-  const html = [
-    '<table><thead><tr><th>Model</th><th>Input</th><th>Output</th><th>Cached Write</th><th>Monthly limit</th></tr></thead><tbody>',
-    '<tr><td>GLM-5.3-Flash</td><td>$0.15</td><td>$0.50</td><td>-</td><td><strong>$60</strong></td></tr>',
-    '<tr><td>Kimi K3</td><td>$3.00</td><td>$15.00</td><td>-</td><td><strong>$15</strong></td></tr>',
-    '<tr><td>DeepSeek V4.1 Flash (Off-Peak)</td><td>$0.15</td><td>$0.60</td><td>-</td><td><strong>$100</strong></td></tr>',
-    '<tr><td>DeepSeek V4.1 Flash (Peak)</td><td>$0.30</td><td>$1.20</td><td>-</td><td><strong>$100</strong></td></tr>',
-    '<tr><td>DeepSeek V4 Pro (Off-Peak)</td><td>$0.66</td><td>$1.98</td><td>-</td><td><strong>$15</strong></td></tr>',
-    '<tr><td>Qwen3.7 Plus (&le; 256K tokens)</td><td>$0.40</td><td>$1.60</td><td>$0.50</td><td><strong>$60</strong></td></tr>',
-    '<tr><td>Beam Free</td><td>Free</td><td>Free</td><td>-</td><td><strong>Unlimited</strong>limited time</td></tr>',
-    '</tbody></table>'
-  ].join('')
-  const parsed = SYNC.parseLimits(html)
+  const payload = {
+    object: 'list',
+    data: [
+      {
+        id: 'deepseek-v4.1-flash',
+        name: 'DeepSeek V4.1 Flash 1017',
+        canonical_id: 'deepseek/deepseek-v4.1-flash-1017',
+        go: { monthly_usage: { go: 100, 'go-plus': 200, 'go-teams': 105 } }
+      },
+      {
+        id: 'glm-5.3',
+        name: 'GLM-5.3',
+        canonical_id: 'zhipuai/glm-5.3',
+        go: { monthly_usage: { go: 200, 'go-plus': 400, 'go-teams': 205 } }
+      },
+      {
+        id: 'deepseek-v4-pro',
+        name: 'DeepSeek V4 Pro',
+        canonical_id: 'deepseek/deepseek-v4-pro',
+        go: { monthly_usage: { go: 15, 'go-plus': 60, 'go-teams': 20 } }
+      },
+      // canonical 后缀与上一条 chat 模型相同、金额不同的变体：主键优先，不许别名覆盖
+      {
+        id: 'gpt-6-luna-decision',
+        name: 'GPT-6 Luna Decision',
+        canonical_id: 'openai/gpt-6-luna',
+        go: { monthly_usage: { go: 10, 'go-plus': 40, 'go-teams': 15 } }
+      },
+      {
+        id: 'gpt-6-luna',
+        name: 'GPT-6 Luna',
+        canonical_id: 'openai/gpt-6-luna',
+        go: { monthly_usage: { go: 15, 'go-plus': 60, 'go-teams': 20 } }
+      },
+      {
+        id: 'muse-ember-1.1-free',
+        name: 'Muse Ember 1.1 Free',
+        canonical_id: 'meta/muse-ember-1.1',
+        go: { monthly_usage: null }
+      },
+      // 没有 go.monthly_usage 的记录整条跳过；只有 go-plus 没有 go 档的也跳过（不拿别档冒充）
+      { id: 'no-go-model', name: 'No Go' },
+      { id: 'plus-only', name: 'Plus Only', go: { monthly_usage: { 'go-plus': 60 } } }
+    ]
+  }
+  const parsed = SYNC.parseLimits(payload)
   assert.notEqual(parsed, null)
-  assert.equal(parsed.limits['deepseek-v4.1-flash'], 100, '带 (Off-Peak)/(Peak) 后缀要归一到同一个 id')
+  assert.equal(parsed.limits['deepseek-v4.1-flash'], 100, '固定取 go 档，不是 go-plus 的 200')
   assert.equal(parsed.limits['deepseek-v4-pro'], 15)
-  assert.equal('glm-5.3-flash' in parsed.limits, false, '非 DeepSeek 模型必须被丢弃')
-  assert.equal('kimi-k3' in parsed.limits, false, '非 DeepSeek 模型必须被丢弃')
-  assert.equal('qwen3.7-plus' in parsed.limits, false, '非 DeepSeek 模型必须被丢弃')
-  assert.equal('beam-free' in parsed.limits, false, '免费模型必须被丢弃')
-  assert.deepEqual(parsed.unlimited, [], '不再跟踪免费模型，unlimited 恒为空')
-  // 没有 Monthly limit 表头的表应被忽略
-  assert.equal(SYNC.parseLimits('<table><tr><td>a</td></tr></table>'), null)
-  // 只有免费模型、没有 DeepSeek 时，等于没解析出任何东西
-  assert.equal(
-    SYNC.parseLimits(
-      '<table><tr><td>Model</td><td>Monthly limit</td></tr></table>' +
-        '<table><tr><td>Beam Free</td><td>Free</td><td>Free</td><td>-</td><td>Unlimited</td></tr></table>'
-    ),
-    null
-  )
+  assert.equal(parsed.limits['glm-5.3'], 200, '非 DeepSeek 模型同样收录（全部模型口径）')
+  assert.equal(parsed.limits['deepseek/deepseek-v4.1-flash-1017'], 100, 'canonical 全名登记为别名键')
+  assert.equal(parsed.limits['deepseek-v4.1-flash-1017'], 100, 'canonical 后缀登记为别名键')
+  assert.equal(parsed.limits['gpt-6-luna'], 15, 'id 主键不被同后缀的 decision 变体别名覆盖')
+  assert.equal(parsed.limits['gpt-6-luna-decision'], 10)
+  assert.equal('muse-ember-1.1-free' in parsed.limits, false, '不限量模型不进金额表')
+  assert.ok(parsed.unlimited.includes('muse-ember-1.1-free'), 'monthly_usage 为 null 进不限量集合')
+  assert.ok(parsed.unlimited.includes('meta/muse-ember-1.1'), '不限量模型的 canonical 别名同样登记')
+  assert.equal('no-go-model' in parsed.limits, false, '没有 go.monthly_usage 的记录跳过')
+  assert.equal('plus-only' in parsed.limits, false, '没有 go 档时跳过，不拿其他档位冒充')
+  // 结构不对一律返回 null（调用方保留旧表）
+  assert.equal(SYNC.parseLimits({}), null)
+  assert.equal(SYNC.parseLimits({ data: [] }), null)
+  assert.equal(SYNC.parseLimits('not json'), null)
+  assert.equal(SYNC.parseLimits(null), null)
 }
 
 // ── 10. 归一化函数抽查 ──
@@ -285,6 +336,31 @@ mockUsageFetch()
   assert.equal(out.json.tableSource, 'cache', '启动时应先采用本地缓存')
   assert.equal(out.json.tableSyncedAt, 1_790_670_000_000)
   assert.deepEqual(out.json.limits, { rolling: 19.8, weekly: 49.5, monthly: 99 }, '缓存值 99 生效')
+  rmSync(path, { force: true })
+}
+
+// ── 11b. 旧文档页缓存迁移：残缺表垫内置全量表，旧键覆盖、缺项由内置补 ──
+{
+  const path = SYNC.cachePath()
+  assert.equal(
+    SYNC.writeCache({
+      syncedAt: 1_790_670_000_000,
+      source: 'https://opencode.ai/v2/docs/console/go/',
+      limits: { 'deepseek-v4-pro': 88 },
+      unlimited: []
+    }),
+    true
+  )
+  mockUsageFetch()
+  const { routes, ctx } = fakeContext('glm-5.3')
+  mod.apply(ctx)
+  const out = await call(routes.get('/dsh-go-quota/usage'))
+  assert.equal(out.json.tableSource, 'cache')
+  assert.deepEqual(out.json.limits, { rolling: 40, weekly: 100, monthly: 200 }, '旧缓存没有的 glm-5.3 由内置表补齐')
+  const second = fakeContext('deepseek-v4-pro')
+  mod.apply(second.ctx)
+  const out2 = await call(second.routes.get('/dsh-go-quota/usage'))
+  assert.equal(out2.json.limits.monthly, 88, '旧缓存里已有的键优先于内置表')
   rmSync(path, { force: true })
 }
 
@@ -385,9 +461,62 @@ mockUsageFetch()
   assert.equal(out.json.deepseek, null, '401 时不给余额')
 }
 
+// ── 16. 同步路径：从 models 接口拉到全量表后，非 DeepSeek 与 canonical 名都命中、来源标 synced ──
+{
+  const usageBody = {
+    usage: {
+      rolling: { status: 'ok', percent: 8, resetsAt: '2026-10-31T20:00:00Z' },
+      weekly: { status: 'ok', percent: 4, resetsAt: '2026-11-02T00:00:00Z' },
+      monthly: { status: 'ok', percent: 34, resetsAt: '2026-11-11T01:05:18Z' }
+    }
+  }
+  globalThis.fetch = async (url) => {
+    const text = String(url)
+    if (text.includes('inference/go/v1/models')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          data: [
+            {
+              id: 'glm-5.3',
+              canonical_id: 'zhipuai/glm-5.3',
+              go: { monthly_usage: { go: 200, 'go-plus': 400, 'go-teams': 205 } }
+            },
+            {
+              id: 'muse-ember-1.1-free',
+              canonical_id: 'meta/muse-ember-1.1',
+              go: { monthly_usage: null }
+            }
+          ]
+        })
+      }
+    }
+    return { ok: true, status: 200, json: async () => usageBody }
+  }
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 30))
+
+  const first = fakeContext('glm-5.3')
+  mod.apply(first.ctx)
+  await settle() // 等启动时的那次同步落地
+  const out = await call(first.routes.get('/dsh-go-quota/usage'))
+  assert.equal(out.json.tableSource, 'synced', '同步成功后额度表来源应为 synced')
+  assert.equal(out.json.limitSource, 'model', '同步表里应命中 glm-5.3')
+  assert.deepEqual(out.json.limits, { rolling: 40, weekly: 100, monthly: 200 }, '固定取 go 档 200')
+
+  const second = fakeContext('meta/muse-ember-1.1')
+  mod.apply(second.ctx)
+  await settle()
+  const out2 = await call(second.routes.get('/dsh-go-quota/usage'))
+  assert.equal(out2.json.unlimited, true, 'canonical 名应命中同步表里的不限量模型')
+  assert.equal(out2.json.limitSource, 'model')
+
+  rmSync(SYNC.cachePath(), { force: true })
+}
+
 // 收尾：还原环境并清掉沙箱
 if (PREVIOUS_DSH_HOME === undefined) delete process.env.DSH_HOME
 else process.env.DSH_HOME = PREVIOUS_DSH_HOME
 rmSync(SANDBOX_HOME, { recursive: true, force: true })
 
-console.log('✅ 全部通过：两代配置读取、profile patch 兜底、DeepSeek 分档、官方页面只解析 DeepSeek、DeepSeek 余额透出与降级、缓存降级、错误分支')
+console.log('✅ 全部通过：两代配置读取、profile patch 兜底、models 接口全量解析（go 档/不限量/canonical 别名）、同步与缓存降级（含旧缓存迁移）、DeepSeek 余额透出与降级、错误分支')
