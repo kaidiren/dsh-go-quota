@@ -509,9 +509,160 @@ mockUsageFetch()
   await settle()
   const out2 = await call(second.routes.get('/dsh-go-quota/usage'))
   assert.equal(out2.json.unlimited, true, 'canonical 名应命中同步表里的不限量模型')
-  assert.equal(out2.json.limitSource, 'model')
+assert.equal(out2.json.limitSource, 'model')
 
   rmSync(SYNC.cachePath(), { force: true })
+}
+
+// ── 17. 并发请求共用在途请求；refresh=10 不强制；失败结果在 TTL 内复用、refresh=1 可强制重试 ──
+{
+  const usageBody = {
+    usage: {
+      rolling: { status: 'ok', percent: 8, resetsAt: '2026-10-31T20:00:00Z' },
+      weekly: { status: 'ok', percent: 4, resetsAt: '2026-11-02T00:00:00Z' },
+      monthly: { status: 'ok', percent: 34, resetsAt: '2026-11-11T01:05:18Z' }
+    }
+  }
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+  let usageCalls = 0
+  let mode = 'slow-ok'
+  globalThis.fetch = async (url) => {
+    const text = String(url)
+    if (text.includes('inference/go/v1/models')) return { ok: false, status: 500, json: async () => ({}) }
+    if (text.includes('api.deepseek.com')) return { ok: false, status: 401, json: async () => ({}) }
+    usageCalls++
+    if (mode === 'slow-ok') await sleep(30)
+    if (mode === 'fail') return { ok: false, status: 403, json: async () => ({}) }
+    return { ok: true, status: 200, json: async () => usageBody }
+  }
+  const { routes, ctx } = fakeContext('deepseek-v4.1-flash')
+  mod.apply(ctx)
+  const handler = routes.get('/dsh-go-quota/usage')
+  const [r1, r2, r3] = await Promise.all([
+    call(handler, '/dsh-go-quota/usage?refresh=1'),
+    call(handler, '/dsh-go-quota/usage?refresh=1'),
+    call(handler)
+  ])
+  assert.equal(usageCalls, 1, '并发的强制与普通请求必须共用同一个在途上游请求')
+  assert.deepEqual([r1.status, r2.status, r3.status], [200, 200, 200])
+  await call(handler)
+  assert.equal(usageCalls, 1, 'TTL 内普通请求命中缓存，不重复打上游')
+  await call(handler, '/dsh-go-quota/usage?refresh=10')
+  assert.equal(usageCalls, 1, 'refresh=10 不是强制刷新，不得绕过缓存')
+  mode = 'ok'
+  await call(handler, '/dsh-go-quota/usage?refresh=1')
+  assert.equal(usageCalls, 2, 'refresh=1 必须强制重新查询')
+  mode = 'fail'
+  const f1 = await call(handler, '/dsh-go-quota/usage?refresh=1')
+  assert.equal(f1.status, 502)
+  assert.equal(usageCalls, 3)
+  const f2 = await call(handler)
+  assert.equal(f2.status, 502)
+  assert.equal(usageCalls, 3, '失败结果在 TTL 内应复用，上游故障时不得按标签数放大请求')
+  const f3 = await call(handler, '/dsh-go-quota/usage?refresh=1')
+  assert.equal(f3.status, 502)
+  assert.equal(usageCalls, 4, '手动强制刷新必须能绕过失败缓存立即重试')
+}
+
+// ── 18. resetsAt 不是合法日期时归一化为空串（前端不得渲染 Invalid Date）──
+{
+  globalThis.fetch = async (url) => {
+    const text = String(url)
+    if (text.includes('inference/go/v1/models')) return { ok: false, status: 500, json: async () => ({}) }
+    if (text.includes('api.deepseek.com')) return { ok: false, status: 401, json: async () => ({}) }
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        usage: {
+          rolling: { status: 'ok', percent: 8, resetsAt: '2026-10-31T20:00:00Z' },
+          weekly: { status: 'ok', percent: 4, resetsAt: 'not-a-date' },
+          monthly: { status: 'ok', percent: 34, resetsAt: 'also-bad' }
+        }
+      })
+    }
+  }
+  const { routes, ctx } = fakeContext('deepseek-v4.1-flash')
+  mod.apply(ctx)
+  const out = await call(routes.get('/dsh-go-quota/usage'))
+  assert.equal(out.status, 200)
+  assert.equal(out.json.usage.weekly.resetsAt, '', '非法 resetsAt 必须归一化为空串')
+  assert.equal(out.json.usage.monthly.resetsAt, '')
+  assert.equal(out.json.usage.rolling.resetsAt, '2026-10-31T20:00:00Z', '合法 resetsAt 原样保留')
+}
+
+// ── 19. DeepSeek 凭据发现只认 deepseek.com 本域，形似域名（notdeepseek.com）不得借用其 apiKeyEnv ──
+{
+  const usageBody = {
+    usage: {
+      rolling: { status: 'ok', percent: 8, resetsAt: '2026-10-31T20:00:00Z' },
+      weekly: { status: 'ok', percent: 4, resetsAt: '2026-11-02T00:00:00Z' },
+      monthly: { status: 'ok', percent: 34, resetsAt: '2026-11-11T01:05:18Z' }
+    }
+  }
+  let deepseekCalls = 0
+  globalThis.fetch = async (url) => {
+    const text = String(url)
+    if (text.includes('inference/go/v1/models')) return { ok: false, status: 500, json: async () => ({}) }
+    if (text.includes('api.deepseek.com')) {
+      deepseekCalls++
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          is_available: true,
+          balance_infos: [{ currency: 'CNY', total_balance: '110.00', granted_balance: '10.00', topped_up_balance: '100.00' }]
+        })
+      }
+    }
+    return { ok: true, status: 200, json: async () => usageBody }
+  }
+  const balanceContext = (providers) => {
+    const routes = new Map()
+    return {
+      routes,
+      ctx: {
+        effect: (fn) => fn(),
+        get(name) {
+          if (name === 'credentials') return { resolve: async () => undefined }
+          if (name === 'configEditor') {
+            return {
+              entries: () => [
+                { options: { id: 'llm-pi-ai' }, fiber: { config: { providers } } },
+                {
+                  options: { id: 'agent-default-model' },
+                  fiber: { config: { provider: 'opencode-go', model: 'deepseek-v4.1-flash' } }
+                }
+              ]
+            }
+          }
+          return undefined
+        },
+        webServer: { register: (options) => routes.set(options.path, options.handler) }
+      }
+    }
+  }
+  const prevDeepSeekKey = process.env.DEEPSEEK_API_KEY
+  const prevTestKey = process.env.GOQ_TEST_BALANCE_KEY
+  delete process.env.DEEPSEEK_API_KEY
+  process.env.GOQ_TEST_BALANCE_KEY = 'test-balance-key'
+  try {
+    const evil = balanceContext({ p: { baseURL: 'https://notdeepseek.com/v1', apiKeyEnv: 'GOQ_TEST_BALANCE_KEY' } })
+    mod.apply(evil.ctx)
+    const outEvil = await call(evil.routes.get('/dsh-go-quota/usage'))
+    assert.equal(deepseekCalls, 0, 'notdeepseek.com 的 apiKeyEnv 不得被用来查询 DeepSeek 余额')
+    assert.equal(outEvil.json.deepseek, null)
+    const real = balanceContext({ p: { baseURL: 'https://api.deepseek.com', apiKeyEnv: 'GOQ_TEST_BALANCE_KEY' } })
+    mod.apply(real.ctx)
+    const outReal = await call(real.routes.get('/dsh-go-quota/usage'))
+    assert.equal(deepseekCalls, 1, 'api.deepseek.com 本域 provider 的 apiKeyEnv 应被发现')
+    assert.equal(outReal.json.deepseek.total, 110)
+  } finally {
+    if (prevDeepSeekKey === undefined) delete process.env.DEEPSEEK_API_KEY
+    else process.env.DEEPSEEK_API_KEY = prevDeepSeekKey
+    if (prevTestKey === undefined) delete process.env.GOQ_TEST_BALANCE_KEY
+    else process.env.GOQ_TEST_BALANCE_KEY = prevTestKey
+  }
 }
 
 // 收尾：还原环境并清掉沙箱

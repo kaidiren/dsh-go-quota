@@ -1,6 +1,6 @@
 {
   "name": "dsh-go-quota",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "DeepSeek Harness 插件：侧边栏只显示 OpenCode Go 订阅额度（5h / 周 / 月 + 重置时间），零配置、无其他任何功能",
   "type": "module",
