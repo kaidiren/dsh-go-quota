@@ -15,19 +15,55 @@ process.env.DSH_HOME = SANDBOX_HOME
 const MODULE = new URL('../lib/index.js', import.meta.url)
 const SYNC = await import(new URL('../lib/limits-sync.js', import.meta.url))
 
-/** 上游返回一份固定的额度响应。 */
+/** mock 全量额度表：覆盖各节断言用到的模型（金额取 go 档）。 */
+const MOCK_MODELS = [
+  {
+    id: 'deepseek-v4.1-flash',
+    name: 'DeepSeek V4.1 Flash 1017',
+    canonical_id: 'deepseek/deepseek-v4.1-flash-1017',
+    go: { monthly_usage: { go: 100, 'go-plus': 200, 'go-teams': 105 } }
+  },
+  {
+    id: 'deepseek-v4-pro',
+    name: 'DeepSeek V4 Pro',
+    canonical_id: 'deepseek/deepseek-v4-pro',
+    go: { monthly_usage: { go: 15, 'go-plus': 60, 'go-teams': 20 } }
+  },
+  {
+    id: 'glm-5.3',
+    name: 'GLM-5.3',
+    canonical_id: 'zhipuai/glm-5.3',
+    go: { monthly_usage: { go: 200, 'go-plus': 400, 'go-teams': 205 } }
+  },
+  {
+    id: 'muse-ember-1.1-free',
+    name: 'Muse Ember 1.1 Free',
+    canonical_id: 'meta/muse-ember-1.1',
+    go: { monthly_usage: null }
+  }
+]
+
+/** 等启动时的那次同步落地（mock fetch 立即返回，30ms 足够）。 */
+const settle = () => new Promise((resolve) => setTimeout(resolve, 30))
+
+/** 上游返回一份固定的额度响应（含可同步成功的 models 全量表）。 */
 function mockUsageFetch() {
-  globalThis.fetch = async () => ({
-    ok: true,
-    status: 200,
-    json: async () => ({
-      usage: {
-        rolling: { status: 'ok', percent: 8, resetsAt: '2026-09-29T20:00:00Z' },
-        weekly: { status: 'ok', percent: 4, resetsAt: '2026-10-05T00:00:00Z' },
-        monthly: { status: 'ok', percent: 34, resetsAt: '2026-10-11T01:05:18Z' }
-      }
-    })
-  })
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('inference/go/v1/models')) {
+      return { ok: true, status: 200, json: async () => ({ data: MOCK_MODELS }) }
+    }
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        usage: {
+          rolling: { status: 'ok', percent: 8, resetsAt: '2026-09-29T20:00:00Z' },
+          weekly: { status: 'ok', percent: 4, resetsAt: '2026-10-05T00:00:00Z' },
+          monthly: { status: 'ok', percent: 34, resetsAt: '2026-10-11T01:05:18Z' }
+        }
+      })
+    }
+  }
 }
 
 /**
@@ -96,6 +132,7 @@ mockUsageFetch()
 {
   const { routes, ctx } = fakeContext('deepseek-v4.1-flash')
   mod.apply(ctx)
+  await settle()
   const handler = routes.get('/dsh-go-quota/usage')
   assert.equal(typeof handler, 'function', '路由应已注册')
 
@@ -109,14 +146,15 @@ mockUsageFetch()
   assert.equal(out.json.usage.monthly.percent, 34)
   // 34% × $100 = $34
   assert.equal((out.json.limits.monthly * out.json.usage.monthly.percent) / 100, 34)
-  // 沙箱里既没有缓存、同步也不会成功（mock 返回的是 usage 结构、不是 models 的 data 数组），所以用内置兜底表
-  assert.equal(out.json.tableSource, 'builtin')
+  // 沙箱里没有预置缓存，启动同步须落地为 synced 全量表
+  assert.equal(out.json.tableSource, 'synced')
 }
 
 // ── 2. 旧版 DSH（settings.get 路径）也必须读到模型 ──
 {
   const { routes, ctx } = fakeContext('deepseek-v4-pro', { legacy: true })
   mod.apply(ctx)
+  await settle()
   const out = await call(routes.get('/dsh-go-quota/usage'))
   assert.equal(out.json.model, 'deepseek-v4-pro')
   assert.equal(out.json.limitSource, 'model')
@@ -128,6 +166,7 @@ mockUsageFetch()
 {
   const { routes, ctx } = fakeContext('deepseek-v4-flash')
   mod.apply(ctx)
+  await settle()
   const out = await call(routes.get('/dsh-go-quota/usage'))
   assert.equal(out.json.limitSource, 'default', '表里没有 deepseek-v4-flash，必须标成 default')
   assert.deepEqual(out.json.limits, { rolling: 12, weekly: 30, monthly: 60 }, '兜底仍给 $60')
@@ -138,17 +177,19 @@ mockUsageFetch()
 {
   const { routes, ctx } = fakeContext('deepseek-flash')
   mod.apply(ctx)
+  await settle()
   const out = await call(routes.get('/dsh-go-quota/usage'))
   assert.equal(out.json.model, 'deepseek-flash', '回报的仍是官方现用名')
   assert.equal(out.json.limitSource, 'model', 'deepseek-flash 就是 V4.1 Flash，必须命中而不是兜底')
   assert.deepEqual(out.json.limits, { rolling: 20, weekly: 50, monthly: 100 }, '同一档 $100')
 }
 
-// ── 3c. canonical 全名与带 provider 前缀的模型名（走内置兜底表）──
+// ── 3c. canonical 全名与带 provider 前缀的模型名（走同步表）──
 mockUsageFetch()
 {
   const { routes, ctx } = fakeContext('deepseek/deepseek-v4.1-flash-1017')
   mod.apply(ctx)
+  await settle()
   const out = await call(routes.get('/dsh-go-quota/usage'))
   assert.equal(out.json.limitSource, 'model', 'canonical 全名应命中（后缀别名）')
   assert.deepEqual(out.json.limits, { rolling: 20, weekly: 50, monthly: 100 })
@@ -156,6 +197,7 @@ mockUsageFetch()
 {
   const { routes, ctx } = fakeContext('opencode-go/glm-5.3')
   mod.apply(ctx)
+  await settle()
   const out = await call(routes.get('/dsh-go-quota/usage'))
   assert.equal(out.json.limitSource, 'model', '带 provider 前缀应按后缀命中')
   assert.deepEqual(out.json.limits, { rolling: 40, weekly: 100, monthly: 200 }, '非 DeepSeek 模型同样命中（全部模型口径）')
@@ -165,6 +207,7 @@ mockUsageFetch()
 {
   const { routes, ctx } = fakeContext('some-unknown-model')
   mod.apply(ctx)
+  await settle()
   const out = await call(routes.get('/dsh-go-quota/usage'))
   assert.equal(out.json.limitSource, 'default')
   assert.deepEqual(out.json.limits, { rolling: 12, weekly: 30, monthly: 60 }, '兜底仍给 $60')
@@ -195,6 +238,7 @@ mockUsageFetch()
   try {
     const { routes, ctx } = fakeContext('ignored', { neither: true })
     mod.apply(ctx)
+    await settle()
     const out = await call(routes.get('/dsh-go-quota/usage'))
     assert.equal(out.json.model, 'deepseek-v4-pro', '应从 profile patch 文本解析出模型')
     assert.equal(out.json.limitSource, 'model')
@@ -211,6 +255,7 @@ mockUsageFetch()
 {
   const { routes, ctx } = fakeContext('muse-ember-1.1-free')
   mod.apply(ctx)
+  await settle()
   const out = await call(routes.get('/dsh-go-quota/usage'))
   assert.equal(out.json.unlimited, true, '免费模型应标为不限量')
   assert.equal(out.json.limitSource, 'model')
@@ -312,7 +357,7 @@ mockUsageFetch()
   assert.equal(SYNC.normalizeModelId(''), null)
 }
 
-// ── 11. 缓存读写 + 启动时用缓存覆盖内置表 ──
+// ── 11. 缓存读写 + 启动时用缓存覆盖空表（同步失败时缓存保持生效）──
 {
   const path = SYNC.cachePath()
   assert.equal(path, join(SANDBOX_HOME, 'storages', 'dsh-go-quota', 'limits.json'))
@@ -329,7 +374,21 @@ mockUsageFetch()
   assert.equal(cached.limits['deepseek-v4-pro'], 99)
   assert.equal(cached.syncedAt, 1_790_670_000_000)
 
-  mockUsageFetch()
+  // 本节要求启动同步失败、缓存表保持生效
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('inference/go/v1/models')) return { ok: false, status: 500, json: async () => ({}) }
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        usage: {
+          rolling: { status: 'ok', percent: 8, resetsAt: '2026-09-29T20:00:00Z' },
+          weekly: { status: 'ok', percent: 4, resetsAt: '2026-10-05T00:00:00Z' },
+          monthly: { status: 'ok', percent: 34, resetsAt: '2026-10-11T01:05:18Z' }
+        }
+      })
+    }
+  }
   const { routes, ctx } = fakeContext('deepseek-v4-pro')
   mod.apply(ctx)
   const out = await call(routes.get('/dsh-go-quota/usage'))
@@ -339,7 +398,7 @@ mockUsageFetch()
   rmSync(path, { force: true })
 }
 
-// ── 11b. 旧文档页缓存迁移：残缺表垫内置全量表，旧键覆盖、缺项由内置补 ──
+// ── 11b. 旧文档页缓存迁移：缓存先垫底，启动同步成功后整体替换为全量表 ──
 {
   const path = SYNC.cachePath()
   assert.equal(
@@ -354,13 +413,15 @@ mockUsageFetch()
   mockUsageFetch()
   const { routes, ctx } = fakeContext('glm-5.3')
   mod.apply(ctx)
+  await settle()
   const out = await call(routes.get('/dsh-go-quota/usage'))
-  assert.equal(out.json.tableSource, 'cache')
-  assert.deepEqual(out.json.limits, { rolling: 40, weekly: 100, monthly: 200 }, '旧缓存没有的 glm-5.3 由内置表补齐')
+  assert.equal(out.json.tableSource, 'synced', '启动同步成功后全量表整体替换残缺缓存')
+  assert.deepEqual(out.json.limits, { rolling: 40, weekly: 100, monthly: 200 }, 'glm-5.3 按同步表 $200 命中')
   const second = fakeContext('deepseek-v4-pro')
   mod.apply(second.ctx)
+  await settle()
   const out2 = await call(second.routes.get('/dsh-go-quota/usage'))
-  assert.equal(out2.json.limits.monthly, 88, '旧缓存里已有的键优先于内置表')
+  assert.equal(out2.json.limits.monthly, 15, '同步表整体替换后 deepseek-v4-pro 为 $15（不再是缓存里的 88）')
   rmSync(path, { force: true })
 }
 
@@ -387,6 +448,9 @@ mockUsageFetch()
     }
   }
   globalThis.fetch = async (url) => {
+    if (String(url).includes('inference/go/v1/models')) {
+      return { ok: true, status: 200, json: async () => ({ data: MOCK_MODELS }) }
+    }
     if (String(url).includes('api.deepseek.com')) {
       return {
         ok: true,
@@ -408,6 +472,7 @@ mockUsageFetch()
   }
   const { routes, ctx } = fakeContext('deepseek-v4.1-flash')
   mod.apply(ctx)
+  await settle()
   const out = await call(routes.get('/dsh-go-quota/usage'))
   assert.equal(out.status, 200)
   assert.deepEqual(
@@ -428,11 +493,15 @@ mockUsageFetch()
     }
   }
   globalThis.fetch = async (url) => {
+    if (String(url).includes('inference/go/v1/models')) {
+      return { ok: true, status: 200, json: async () => ({ data: MOCK_MODELS }) }
+    }
     if (String(url).includes('api.deepseek.com')) throw new Error('boom')
     return { ok: true, status: 200, json: async () => usageBody }
   }
   const { routes, ctx } = fakeContext('deepseek-v4.1-flash')
   mod.apply(ctx)
+  await settle()
   const out = await call(routes.get('/dsh-go-quota/usage'))
   assert.equal(out.status, 200, '余额失败不能让整个路由失败')
   assert.equal(out.json.deepseek, null, '拿不到余额时为 null')
@@ -494,7 +563,6 @@ mockUsageFetch()
     }
     return { ok: true, status: 200, json: async () => usageBody }
   }
-  const settle = () => new Promise((resolve) => setTimeout(resolve, 30))
 
   const first = fakeContext('glm-5.3')
   mod.apply(first.ctx)
@@ -663,6 +731,73 @@ assert.equal(out2.json.limitSource, 'model')
     if (prevTestKey === undefined) delete process.env.GOQ_TEST_BALANCE_KEY
     else process.env.GOQ_TEST_BALANCE_KEY = prevTestKey
   }
+}
+
+// ── 20. 付费版与免费版共存：短名 muse-ember-1.1 必须归付费条目，不许被 -free 别名抢成不限量 ──
+{
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('inference/go/v1/models')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          data: [
+            { id: 'muse-ember-1.1-free', name: 'Muse Ember 1.1 Free', canonical_id: 'meta/muse-ember-1.1', go: { monthly_usage: null } },
+            { id: 'muse-ember-1.1', name: 'Muse Ember 1.1', canonical_id: 'meta/muse-ember-1.1', go: { monthly_usage: { go: 60 } } }
+          ]
+        })
+      }
+    }
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        usage: {
+          rolling: { status: 'ok', percent: 8, resetsAt: '2026-10-31T20:00:00Z' },
+          weekly: { status: 'ok', percent: 4, resetsAt: '2026-11-02T00:00:00Z' },
+          monthly: { status: 'ok', percent: 34, resetsAt: '2026-11-11T01:05:18Z' }
+        }
+      })
+    }
+  }
+  const { routes, ctx } = fakeContext('muse-ember-1.1')
+  mod.apply(ctx)
+  await settle()
+  const out = await call(routes.get('/dsh-go-quota/usage'))
+  assert.equal(out.json.unlimited, false, '付费版与免费版共存时短名必须归付费版，不能标不限量')
+  assert.equal(out.json.limitSource, 'model')
+  assert.equal(out.json.limits.monthly, 60, '按付费条目 go 档 $60 命中')
+}
+
+// ── 21. 当前表匹配不到模型时强制重拉一次官方表：启动同步失败后首次查询应自救命中 ──
+{
+  let modelsCalls = 0
+  globalThis.fetch = async (url) => {
+    const text = String(url)
+    if (text.includes('inference/go/v1/models')) {
+      modelsCalls++
+      if (modelsCalls === 1) return { ok: false, status: 500, json: async () => ({}) }
+      return { ok: true, status: 200, json: async () => ({ data: MOCK_MODELS }) }
+    }
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        usage: {
+          rolling: { status: 'ok', percent: 8, resetsAt: '2026-10-31T20:00:00Z' },
+          weekly: { status: 'ok', percent: 4, resetsAt: '2026-11-02T00:00:00Z' },
+          monthly: { status: 'ok', percent: 34, resetsAt: '2026-11-11T01:05:18Z' }
+        }
+      })
+    }
+  }
+  const { routes, ctx } = fakeContext('deepseek-v4.1-flash')
+  mod.apply(ctx)
+  await settle() // 启动同步（第一次）失败落地，额度表仍为空
+  const out = await call(routes.get('/dsh-go-quota/usage'))
+  assert.equal(modelsCalls, 2, '匹配不到时应强制重拉一次官方表')
+  assert.equal(out.json.limitSource, 'model', '强拉成功后应命中额度表')
+  assert.equal(out.json.limits.monthly, 100)
 }
 
 // 收尾：还原环境并清掉沙箱

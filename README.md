@@ -44,19 +44,18 @@ dsh plugin --profile web remove dsh-go-quota
 `monthly_usage === null` 表示限时免费 / 不限量模型。插件**固定取 `go` 档**（与旧口径一致，
 如 `deepseek-v4.1-flash` 显示 **$100**，不是 go-plus 的 $200），**全部模型**都收录。
 
-插件会**每小时抓一次这个接口**，得到 `model id → 月上限（美元）` 的表并缓存到本地：
+插件会**每 5 分钟抓一次这个接口**，得到 `model id → 月上限（美元）` 的表并缓存到本地；查询时当前模型在表里匹配不到，会**强制重拉一次**再匹配：
 
 ```
 $DSH_HOME/storages/dsh-go-quota/limits.json
 ```
 
-生效层次（任何一层拿不到就往下退，永不中断）：
+生效层次（额度表只有两层；两者都拿不到时为空表，只显示百分比、不报错）：
 
 | 优先级 | 来源 | 何时使用 |
 |---|---|---|
-| 1 | **刚同步的 models 接口** | 每小时的定时抓取成功时；`tableSource: "synced"` |
+| 1 | **刚同步的 models 接口** | 每 5 分钟的定时抓取成功时；`tableSource: "synced"` |
 | 2 | **本地缓存** | 启动时先用缓存（不依赖网络）；抓取失败也继续用；`tableSource: "cache"` |
-| 3 | **内置兜底表** | 从没同步过、也没有缓存时；`tableSource: "builtin"`（2026-12-10 的接口快照） |
 
 官方窗口规则：*5-hour — 20% of the monthly limit; weekly — 50%; monthly — 100%*。
 所以本机（`deepseek-v4.1-flash`，$100 档）显示的上限是 **$100**，对应 5H $20 / 周 $50。
@@ -64,11 +63,13 @@ $DSH_HOME/storages/dsh-go-quota/limits.json
 模型匹配：额度表以接口的 `id` 为主键（如 `deepseek-v4.1-flash` $100、`deepseek-v4-pro` $15、
 `glm-5.3` $200），同时把 `canonical_id` 全名（如 `meta/muse-ember-1.1`）、其 `/` 后缀、
 显示名归一化形式登记为别名键；查找时依次试原名（小写）、`/` 后缀（去掉 provider 前缀）、
-少量手工别名（官方现用名 `deepseek-flash` → `deepseek-v4.1-flash` 等）。只做精确匹配，
+少量手工别名（官方现用名 `deepseek-flash` → `deepseek-v4.1-flash` 等），且**金额命中优先于
+不限量命中**（付费版与免费版同在表中时短名归付费版）。只做精确匹配，
 不做前缀/版本号模糊匹配（退役变体 `deepseek-v4-flash` 不会蒙混命中）。
 `monthly_usage === null` 的限时免费模型进不限量集合，卡片金额位显示 `(∞)`、悬停标注「限时免费 · 不限量」。
 
-> 接口改版导致解析失败时，插件会**静默保留上一份可用数据**（缓存或内置表），不会报错也不会崩。
+> 接口改版导致解析失败时，插件会**静默保留上一份可用数据**（本地缓存），不会报错也不会崩；
+> 当前模型在表中匹配不到时，查询路径还会强制重拉一次官方表再匹配。
 > 想手动确认同步状态，看卡片悬停提示里的「额度表同步于 …」。
 > 权威金额始终以 [OpenCode 控制台](https://opencode.ai/auth) 为准。
 
@@ -103,7 +104,7 @@ host 半边把它归一化成 `{ fetchedAt, model, limitSource, tableSource, tab
 查询结果做 60 秒进程内缓存（多个标签页共用一次上游请求）。
 **API Key 始终留在宿主进程，浏览器永远看不到。**
 
-「总额度」的金额不来自 usage 接口，而是每小时同步的结构化 models 接口（无需 Key）：
+「总额度」的金额不来自 usage 接口，而是每 5 分钟同步的结构化 models 接口（无需 Key）：
 
 ```
 GET https://opencode.ai/inference/go/v1/models
