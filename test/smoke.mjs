@@ -3,7 +3,7 @@
 //
 //   node test/smoke.mjs
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -800,9 +800,39 @@ assert.equal(out2.json.limitSource, 'model')
   assert.equal(out.json.limits.monthly, 100)
 }
 
+// ── 22. 峰谷门控：只有 DeepSeek 系列模型在高峰时段才算忙时，其他模型与模型未知恒为闲时 ──
+{
+  const clientSource = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+  const start = clientSource.indexOf('// >>> peak-schedule')
+  const end = clientSource.indexOf('// <<< peak-schedule')
+  assert.ok(start >= 0 && end > start, 'client.js 应保留 peak-schedule 提取标记')
+  const section = clientSource.slice(clientSource.indexOf('\n', start) + 1, end)
+  const peakApi = new Function(section + '\nreturn { isPeakNow, isDeepSeekModel, isPeakForModel }')()
+
+  // 北京周三 10:00（2026-12-23T02:00:00Z）：工作日高峰段内
+  const peakMoment = new Date('2026-12-23T02:00:00Z')
+  assert.equal(peakApi.isPeakNow(peakMoment), true, '该时刻本身应为高峰时段')
+  assert.equal(peakApi.isPeakForModel('deepseek-v4-pro', peakMoment), true, 'DeepSeek 模型在高峰时段为忙时')
+  assert.equal(peakApi.isPeakForModel('deepseek/deepseek-v4-pro', peakMoment), true, 'canonical 形式同样命中')
+  assert.equal(peakApi.isPeakForModel('DeepSeek V4.1 Flash', peakMoment), true, '大小写不敏感')
+  assert.equal(peakApi.isPeakForModel('glm-5.3', peakMoment), false, '非 DeepSeek 模型恒为闲时')
+  assert.equal(peakApi.isPeakForModel('muse-ember-1.1', peakMoment), false, '非 DeepSeek 模型恒为闲时')
+  assert.equal(peakApi.isPeakForModel(null, peakMoment), false, '模型未知时按闲时')
+  assert.equal(peakApi.isPeakForModel('', peakMoment), false, '空模型名按闲时')
+  assert.equal(peakApi.isDeepSeekModel(undefined), false, '非字符串模型名不算 DeepSeek 系列')
+
+  // 北京周三 20:00（2026-12-23T12:00:00Z）：同日低谷段，DeepSeek 模型也为闲时
+  const offPeakMoment = new Date('2026-12-23T12:00:00Z')
+  assert.equal(peakApi.isPeakNow(offPeakMoment), false, '该时刻应为低谷时段')
+  assert.equal(peakApi.isPeakForModel('deepseek-v4-pro', offPeakMoment), false, '低谷时段 DeepSeek 模型仍为闲时')
+
+  // 北京周六 10:00（2026-12-26T02:00:00Z）：周末全天低谷
+  assert.equal(peakApi.isPeakForModel('deepseek-v4-pro', new Date('2026-12-26T02:00:00Z')), false, '周末 DeepSeek 模型为闲时')
+}
+
 // 收尾：还原环境并清掉沙箱
 if (PREVIOUS_DSH_HOME === undefined) delete process.env.DSH_HOME
 else process.env.DSH_HOME = PREVIOUS_DSH_HOME
 rmSync(SANDBOX_HOME, { recursive: true, force: true })
 
-console.log('✅ 全部通过：两代配置读取、profile patch 兜底、models 接口全量解析（go 档/不限量/canonical 别名）、同步与缓存降级（含旧缓存迁移）、DeepSeek 余额透出与降级、错误分支')
+console.log('✅ 全部通过：两代配置读取、profile patch 兜底、models 接口全量解析（go 档/不限量/canonical 别名）、同步与缓存降级（含旧缓存迁移）、DeepSeek 余额透出与降级、峰谷门控（仅 DeepSeek 系列模型算忙时）、错误分支')
